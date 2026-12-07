@@ -14,6 +14,7 @@ if (posthogToken) {
     ui_host: 'https://us.posthog.com',
     defaults: '2026-05-30',
     capture_exceptions: true,
+    respect_dnt: true,
     debug: import.meta.env.DEV,
   });
   posthog.register({ site_id: 'browserbud.com', site_name: 'BrowserBud' });

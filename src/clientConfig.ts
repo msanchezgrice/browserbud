@@ -9,6 +9,12 @@ type ResolveAnalyticsApiUrlInput = {
   windowHostname?: string | null;
 };
 
+type RemoteAnalyticsEnabledInput = {
+  configuredUrl?: string | null;
+  enableRemoteAnalytics?: string | null;
+  windowHostname?: string | null;
+};
+
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 function trimToValue(value?: string | null): string {
@@ -17,6 +23,19 @@ function trimToValue(value?: string | null): string {
 
 function stripTrailingSlash(value: string): string {
   return value.replace(/\/+$/, '');
+}
+
+export function isRemoteAnalyticsEnabled(input: RemoteAnalyticsEnabledInput = {}): boolean {
+  if (trimToValue(input.configuredUrl)) {
+    return true;
+  }
+
+  const windowHostname = trimToValue(input.windowHostname).toLowerCase();
+  if (windowHostname && LOCAL_HOSTNAMES.has(windowHostname)) {
+    return true;
+  }
+
+  return trimToValue(input.enableRemoteAnalytics).toLowerCase() === 'true';
 }
 
 export function resolveAnalyticsApiUrl(input: ResolveAnalyticsApiUrlInput = {}): string | null {

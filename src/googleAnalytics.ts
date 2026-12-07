@@ -11,6 +11,7 @@ declare global {
   interface Window {
     dataLayer?: unknown[];
     gtag?: (...args: unknown[]) => void;
+    doNotTrack?: string;
     __browserBudGa4Installed?: boolean;
   }
 }

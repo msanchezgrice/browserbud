@@ -5,7 +5,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { DEFAULT_AUTO_SAVE_INTERVAL_MS, buildAutoSavePrompt } from './autoSave';
-import { completeAnalyticsSession, createAnalyticsSession, fetchAnalyticsSessionTimeline, fetchAnalyticsSessions, fetchLatestAnalyticsSessionTimeline, generateAnalyticsSessionRecap, recordAnalyticsEvent, recordAnalyticsMemory, recordAnalyticsTurn } from './analyticsApi';
+import { REMOTE_ANALYTICS_ENABLED, completeAnalyticsSession, createAnalyticsSession, fetchAnalyticsSessionTimeline, fetchAnalyticsSessions, fetchLatestAnalyticsSessionTimeline, generateAnalyticsSessionRecap, recordAnalyticsEvent, recordAnalyticsMemory, recordAnalyticsTurn } from './analyticsApi';
 import type { AnalyticsMemoryInput, AnalyticsRawEventInput, AnalyticsRawEventRecord, AnalyticsSessionListItem, AnalyticsSessionTimeline } from './analyticsTypes';
 import { buildAppTabPath, resolveAppTabRoute, type AppTabRoute } from './appSurface';
 import {
@@ -38,6 +38,7 @@ import {
   type PageInsight,
 } from './pageInsights';
 import { getRuntimeSupport } from './runtimeSupport';
+import { trackFunnelEvent } from './telemetry';
 
 const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || 'gemini-3.1-flash-live-preview';
 const DEV_DEFAULT_API_KEY = process.env.BROWSERBUD_DEV_DEFAULT_API_KEY || '';
@@ -176,19 +177,19 @@ const CAPTURE_MODES: Array<{
   description: string;
 }> = [
   {
-    id: 'multimodal',
-    label: 'Multimodal',
-    description: 'Use the Chrome extension and screen-share together.',
-  },
-  {
     id: 'screen-share',
     label: 'Screen Only',
-    description: 'Keep the current visual-only capture flow.',
+    description: 'Share a tab, window, or screen directly in your browser. No extension needed.',
+  },
+  {
+    id: 'multimodal',
+    label: 'Multimodal',
+    description: 'Use the local Chrome extension and screen-share together.',
   },
   {
     id: 'browser-extension',
     label: 'Extension Only',
-    description: 'Use browser-native context without screen-share.',
+    description: 'Use Chrome extension context without screen-share.',
   },
 ];
 
@@ -284,6 +285,10 @@ function getPrependedDelta(currentValue: string, baselineValue: string): string 
 }
 
 function getHistoryUnavailableMessage(hasStoredFallback: boolean): string {
+  if (!REMOTE_ANALYTICS_ENABLED) {
+    return '';
+  }
+
   const hostname = typeof window === 'undefined' ? '' : window.location.hostname;
   if (hasStoredFallback) {
     return 'Showing browser-only session history from this device because the analytics backend is unavailable.';
@@ -540,7 +545,7 @@ export default function App() {
 
   const [personality, setPersonality] = useState(personas[0].id);
   const [userApiKey, setUserApiKey] = useState(() => readInitialApiKey());
-  const [captureMode, setCaptureMode] = useState<CaptureMode>('multimodal');
+  const [captureMode, setCaptureMode] = useState<CaptureMode>('screen-share');
   const [commentaryFrequency, setCommentaryFrequency] = useState(0);
   const [frequency, setFrequency] = useState(DEFAULT_AUTO_SAVE_INTERVAL_MS);
   const [isSharing, setIsSharing] = useState(false);
@@ -566,6 +571,9 @@ export default function App() {
   // Custom Persona State
   const [showAddPersona, setShowAddPersona] = useState(false);
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
+  const [showDebugCards, setShowDebugCards] = useState(false);
+  const [showExtensionPanel, setShowExtensionPanel] = useState(false);
+  const [showExtensionDiagnostics, setShowExtensionDiagnostics] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [extensionBridgeReady, setExtensionBridgeReady] = useState(false);
   const [extensionBridgeChecked, setExtensionBridgeChecked] = useState(false);
@@ -609,6 +617,8 @@ export default function App() {
   const tabContentScrollRef = useRef<HTMLDivElement>(null);
   const settingsPanelRef = useRef<HTMLDivElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement>(null);
+  const previousConfiguredApiKeyRef = useRef<boolean>(Boolean(userApiKey.trim()));
   
   // Live API & Audio Refs
   const sessionRef = useRef<Promise<any> | null>(null);
@@ -685,7 +695,20 @@ export default function App() {
   }, [isRunning, selectedPersonality]);
 
   useEffect(() => {
+    const previousTitle = document.title;
+    document.title = 'BrowserBud App — Screen-Aware AI Companion';
+    return () => {
+      document.title = previousTitle;
+    };
+  }, []);
+
+  useEffect(() => {
     createStoredApiKeyController(getSafeLocalStorage()).set(userApiKey);
+    const hasKey = Boolean(userApiKey.trim());
+    if (hasKey && !previousConfiguredApiKeyRef.current) {
+      trackFunnelEvent('api_key_saved', { has_key: true });
+    }
+    previousConfiguredApiKeyRef.current = hasKey;
   }, [userApiKey]);
 
   useEffect(() => {
@@ -1134,7 +1157,8 @@ export default function App() {
           videoRef.current.srcObject = stream;
         }
         setIsSharing(true);
-        
+        trackFunnelEvent('screen_share_started', { capture_mode: captureMode });
+
         stream.getVideoTracks()[0].onended = () => {
           setIsSharing(false);
           if (isRunning) stopLive();
@@ -1565,6 +1589,7 @@ export default function App() {
       sourceUrl: pageContext.url,
       sourceEventIds: [eventId],
     });
+    trackFunnelEvent('note_saved', { note_kind: 'helpful_info', source });
 
     return true;
   };
@@ -1593,7 +1618,14 @@ export default function App() {
     const localSessions = readLocalHistorySessions(20);
     if (!response) {
       setHistorySessions(localSessions);
-      setHistoryError(getHistoryUnavailableMessage(localSessions.length > 0));
+      setSelectedHistorySessionId((current) => {
+        if (current && localSessions.some((item) => item.session.id === current)) {
+          return current;
+        }
+        return localSessions[0]?.session.id ?? null;
+      });
+      const unavailableMsg = getHistoryUnavailableMessage(localSessions.length > 0);
+      setHistoryError(unavailableMsg || null);
       setHistoryLoading(false);
       return;
     }
@@ -1689,6 +1721,14 @@ export default function App() {
       },
     }, sessionId);
 
+    if (!isReconnect) {
+      trackFunnelEvent('session_started', {
+        capture_mode: captureMode,
+        persona_id: selectedPersonality.id,
+        search_enabled: sessionSearchEnabled,
+      });
+    }
+
     if (historySurfaceOpen) {
       void refreshHistorySessions();
     }
@@ -1700,6 +1740,11 @@ export default function App() {
     if (!sessionId) {
       return;
     }
+
+    trackFunnelEvent('session_completed', {
+      reason,
+      capture_mode: localHistoryCapture?.captureMode || captureMode,
+    });
 
     const endedAt = new Date().toISOString();
     recordAnalyticsEventSafe({
@@ -2995,6 +3040,7 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
                         sourceUrl,
                         sourceEventIds: [eventId],
                       });
+                      trackFunnelEvent('note_saved', { note_kind: 'activity_log' });
                       functionResponses.push({ id: call.id, name: call.name, response: { result: 'success' } });
                       continue;
                     }
@@ -3029,6 +3075,7 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
                         sourceUrl: pageContext.url,
                         sourceEventIds: [eventId],
                       });
+                      trackFunnelEvent('note_saved', { note_kind: 'saved_note' });
                       functionResponses.push({ id: call.id, name: call.name, response: { result: 'success' } });
                       continue;
                     }
@@ -3393,6 +3440,13 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
         : 'Idle';
   const canStartCompanion = (!captureRequirements.requiresScreenShare || isSharing)
     && (!captureRequirements.requiresExtension || extensionBridgeReady);
+  const primaryButtonShowsShareCta = Boolean(
+    !isRunning
+    && configuredApiKey
+    && !(captureRequirements.requiresExtension && !extensionBridgeReady)
+    && captureRequirements.requiresScreenShare
+    && !isSharing,
+  );
   const startButtonLabel = (() => {
     if (isRunning) {
       return 'Stop Companion';
@@ -3401,12 +3455,46 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
       return 'Open Settings for Key';
     }
     if (captureRequirements.requiresExtension && !extensionBridgeReady) {
-      return extensionBridgeChecked ? 'Reload With Extension' : 'Checking Extension';
+      return extensionBridgeChecked ? 'Switch to Screen Only' : 'Checking Extension';
     }
     if (captureRequirements.requiresScreenShare && !isSharing) {
-      return captureMode === 'multimodal' ? 'Share Screen to Start' : 'Share Tab/Screen';
+      return 'Share Tab/Screen';
     }
     return 'Start Companion';
+  })();
+  const handlePrimaryAction = () => {
+    if (isRunning) {
+      toggleRunning();
+      return;
+    }
+    if (!configuredApiKey) {
+      setShowSettingsPanel(true);
+      window.setTimeout(() => {
+        apiKeyInputRef.current?.focus();
+      }, 60);
+      return;
+    }
+    if (captureRequirements.requiresExtension && !extensionBridgeReady) {
+      setCaptureMode('screen-share');
+      return;
+    }
+    if (captureRequirements.requiresScreenShare && !isSharing) {
+      void toggleSharing();
+      return;
+    }
+    toggleRunning();
+  };
+  const primaryButtonClassName = (() => {
+    if (isRunning) {
+      return 'bg-rose-50 text-rose-600 hover:bg-rose-100 border border-rose-200';
+    }
+    if (!configuredApiKey || (captureRequirements.requiresExtension && !extensionBridgeReady)) {
+      return 'bg-amber-600 text-white hover:bg-amber-700 shadow-sm shadow-amber-600/15';
+    }
+    if (canStartCompanion || primaryButtonShowsShareCta) {
+      return 'bg-teal-600 text-white hover:bg-teal-700 shadow-md shadow-teal-600/15';
+    }
+    return 'bg-stone-100 text-stone-400 cursor-not-allowed';
   })();
   const renderHistoryEventCard = (event: AnalyticsRawEventRecord, variant: 'forensic' | 'raw' = 'raw') => {
     const payload = event.payload || {};
@@ -3562,252 +3650,149 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
     <div className="min-h-screen bg-[#FAFAF8] text-stone-900 font-sans selection:bg-teal-500/20">
       <canvas ref={canvasRef} className="hidden" />
 
-      <div className="max-w-6xl mx-auto p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 h-screen max-h-screen min-h-0 overflow-hidden">
+      <div className="max-w-6xl mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 lg:h-screen lg:max-h-screen min-h-0 lg:overflow-hidden">
 
         {/* Left Panel: Configuration */}
-        <div className="lg:col-span-4 flex flex-col gap-6 h-full overflow-y-auto pr-2 pb-8 custom-scrollbar">
-	          <div className="space-y-3">
-	            <div className="space-y-2">
-	              <h1 className="text-xl font-semibold tracking-tight flex items-center gap-2.5">
-                <Monitor className="w-6 h-6 text-teal-600" />
-                BrowserBud
-              </h1>
-              <p className="text-sm text-stone-500">
-                BYO Gemini key alpha for turning live browsing into recaps, saved context, and session history.
-	              </p>
-	            </div>
-	            {errorMsg && (
-	              <div className="rounded-xl border border-stone-200 bg-stone-50 px-4 py-3 text-sm text-stone-700 shadow-sm">
-	                {errorMsg}
-	              </div>
-	            )}
-	            <div className="rounded-xl border border-stone-200 bg-white px-4 py-3 text-sm text-stone-600 shadow-sm">
-	              {configuredApiKey
-	                ? 'Gemini key is stored locally on this device. Use the settings button in the top-right to review or clear it.'
-	                : 'Add your Gemini key from the settings button in the top-right before starting the companion.'}
-	            </div>
-	          </div>
+        <div className="lg:col-span-4 flex flex-col gap-5 lg:h-full lg:overflow-y-auto lg:pr-2 pb-6 custom-scrollbar">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h1 className="text-xl font-semibold tracking-tight flex items-center gap-2.5">
+                  <Monitor className="w-6 h-6 text-teal-600" />
+                  BrowserBud
+                </h1>
+                <p className="text-xs leading-5 text-stone-500">
+                  BYO Gemini key alpha for turning live browsing into recaps, saved context, and session history.
+                </p>
+              </div>
+              <a
+                href="/"
+                className="shrink-0 rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-50"
+              >
+                Home
+              </a>
+            </div>
+            {errorMsg && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700 shadow-sm">
+                {errorMsg}
+              </div>
+            )}
+          </div>
 
-		          <div className="bg-white border border-[#E8E5E0] rounded-xl p-5 space-y-6 shadow-sm">
+          {/* Primary Above-the-Fold Quick Start & Controls */}
+          <div
+            data-testid="primary-controls-card"
+            className="bg-white border border-[#E8E5E0] rounded-xl p-4 space-y-3 shadow-sm"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSettingsPanel(true);
+                  window.setTimeout(() => {
+                    apiKeyInputRef.current?.focus();
+                  }, 60);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium transition-colors ${
+                  configuredApiKey
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                    : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${configuredApiKey ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                {configuredApiKey ? 'Gemini Key Ready' : '1. Add Gemini Key'}
+              </button>
+              {captureRequirements.requiresScreenShare && (
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
+                  isSharing
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : 'border-stone-200 bg-stone-50 text-stone-600'
+                }`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${isSharing ? 'bg-emerald-500' : 'bg-stone-400'}`} />
+                  {isSharing ? 'Screen Shared' : '2. Share Screen'}
+                </span>
+              )}
+            </div>
 
-		            <div className="space-y-3">
-		              <label className="text-sm font-medium text-stone-700 flex items-center gap-2">
-		                <Globe className="w-4 h-4 text-stone-400" />
-		                Capture Mode
-		              </label>
-		              <div className="grid grid-cols-1 gap-2">
-		                {CAPTURE_MODES.map((mode) => (
-		                  <button
-		                    key={mode.id}
-		                    type="button"
-		                    onClick={() => setCaptureMode(mode.id)}
-		                    disabled={isRunning}
-		                    className={`rounded-xl border px-4 py-3 text-left transition-colors ${
-		                      captureMode === mode.id
-		                        ? 'border-teal-300 bg-teal-50'
-		                        : 'border-stone-200 bg-white hover:bg-stone-50'
-		                    } ${isRunning ? 'cursor-not-allowed opacity-60' : ''}`}
-		                  >
-		                    <div className="flex items-center justify-between gap-3">
-		                      <div className="text-sm font-medium text-stone-900">{mode.label}</div>
-		                      <div className={`text-[11px] font-semibold uppercase tracking-[0.14em] ${
-		                        captureMode === mode.id ? 'text-teal-700' : 'text-stone-400'
-		                      }`}>
-		                        {captureMode === mode.id ? 'Selected' : 'Available'}
-		                      </div>
-		                    </div>
-		                    <p className="mt-1 text-xs leading-5 text-stone-500">{mode.description}</p>
-		                  </button>
-		                ))}
-		              </div>
-		            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                data-testid="primary-action-button"
+                onClick={handlePrimaryAction}
+                className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-semibold transition-all ${primaryButtonClassName}`}
+              >
+                {isRunning ? <Square className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+                {startButtonLabel}
+              </button>
 
-		            <div className="space-y-3 rounded-xl border border-stone-200 bg-stone-50 p-4">
-		              <div className="flex items-center justify-between gap-3">
-		                <div>
-		                  <div className="text-sm font-medium text-stone-800">Chrome Extension Context</div>
-		                  <p className="mt-1 text-xs leading-5 text-stone-500">
-		                    Browser-native URL, nav, headings, forms, and action anchors for multimodal guidance.
-		                  </p>
-		                </div>
-		                <button
-		                  type="button"
-		                  onClick={() => {
-		                    postBrowserBudBridgeRequest('REQUEST_EXTENSION_STATUS');
-		                    postBrowserBudBridgeRequest('REQUEST_ACTIVE_CONTEXT');
-		                  }}
-		                  className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
-		                >
-		                  Refresh
-		                </button>
-		              </div>
-		              <div className="flex items-center gap-2">
-		                <span className={`h-2.5 w-2.5 rounded-full ${
-		                  extensionNeedsUpgrade
-		                    ? 'bg-rose-500'
-		                    : extensionBridgeReady
-		                      ? 'bg-emerald-500'
-		                      : extensionBridgeChecked
-		                        ? 'bg-amber-500'
-		                        : 'bg-stone-300'
-		                }`} />
-		                <span className="text-xs font-medium uppercase tracking-[0.14em] text-stone-500">
-		                  {extensionStatus}
-		                </span>
-		                {extensionVersion && (
-		                  <span className="text-xs text-stone-400">v{extensionVersion}</span>
-		                )}
-		              </div>
-                  {extensionNeedsUpgrade && (
-                    <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs leading-5 text-rose-700">
-                      Installed extension version is too old for page warming, overlay, and highlight. Required: v{REQUIRED_EXTENSION_VERSION}+.
-                      Reload the BrowserBud extension, then reload BrowserBud and the actual browsing tab.
-                    </div>
-                  )}
-                  {extensionBridgeIssue && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800">
-                      {extensionBridgeIssue}
-                    </div>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => runOverlayDiagnostic(true)}
-                      className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
-                    >
-                      Test Overlay
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => runOverlayDiagnostic(false)}
-                      className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
-                    >
-                      Clear Overlay
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void runHighlightDiagnostic();
-                      }}
-                      className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
-                    >
-                      Test Highlight
-                    </button>
-                  </div>
-                  {extensionDiagnosticsMessage && (
-                    <div className="rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs leading-5 text-stone-600">
-                      {extensionDiagnosticsMessage}
-                    </div>
-                  )}
-		              {browserContextPacket ? (
-		                <div className="rounded-xl border border-stone-200 bg-white px-4 py-3">
-		                  <div className="text-sm font-medium text-stone-900">{browserContextPacket.title}</div>
-		                  <div className="mt-1 break-all text-xs text-teal-700">{browserContextPacket.url}</div>
-                      {cleanInlineText(browserContextPacket.page.metaDescription) && (
-                        <div className="mt-2 text-xs leading-5 text-stone-500">
-                          {browserContextPacket.page.metaDescription}
-                        </div>
-                      )}
-		                  <div className="mt-3 grid grid-cols-3 gap-2 text-xs text-stone-500">
-		                    <div className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-2">
-		                      <div className="uppercase tracking-[0.12em] text-stone-400">Section</div>
-		                      <div className="mt-1 font-medium text-stone-700">
-		                        {browserContextPacket.location.activeSection || 'Unknown'}
-		                      </div>
-		                    </div>
-		                    <div className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-2">
-		                      <div className="uppercase tracking-[0.12em] text-stone-400">Headings</div>
-		                      <div className="mt-1 font-medium text-stone-700">{browserContextPacket.contentMap.headings.length}</div>
-		                    </div>
-		                    <div className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-2">
-		                      <div className="uppercase tracking-[0.12em] text-stone-400">Anchors</div>
-		                      <div className="mt-1 font-medium text-stone-700">{browserContextPacket.anchors.length}</div>
-		                    </div>
-		                  </div>
-		                </div>
-		              ) : (
-		                <div className="rounded-xl border border-dashed border-stone-300 bg-white px-4 py-3 text-xs leading-5 text-stone-500">
-		                  {extensionBridgeReady
-		                    ? 'Extension bridge is connected, but no active browser page snapshot has arrived yet.'
-		                    : extensionBridgeChecked
-		                      ? 'Extension not detected in this tab yet. Install it and reload BrowserBud to enable multimodal context.'
-		                      : 'Checking whether the BrowserBud Chrome extension is available in this tab.'}
-		                </div>
-		              )}
-		              <div className="rounded-xl border border-stone-200 bg-white px-4 py-3">
-		                <div className="flex items-center justify-between gap-3">
-		                  <div>
-		                    <div className="text-sm font-medium text-stone-900">Prepared Page Analysis</div>
-		                    <p className="mt-1 text-xs leading-5 text-stone-500">
-		                      BrowserBud warms a deeper page summary and navigation hints in the background for the current page or PDF.
-		                    </p>
-		                  </div>
-		                  <div className={`rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] ${
-		                    pageInsightStatus === 'ready'
-		                      ? 'bg-emerald-50 text-emerald-700'
-		                      : pageInsightStatus === 'warming'
-		                        ? 'bg-amber-50 text-amber-700'
-		                        : pageInsightStatus === 'error'
-		                          ? 'bg-rose-50 text-rose-700'
-		                          : 'bg-stone-100 text-stone-500'
-		                  }`}>
-		                    {pageInsightStatusLabel}
-		                  </div>
-		                </div>
-		                {pageInsight ? (
-		                  <div className="mt-3 space-y-3 text-xs text-stone-600">
-		                    <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2 leading-5 text-stone-700">
-		                      {pageInsight.summary}
-		                    </div>
-		                    {pageInsight.navigationTips.length > 0 && (
-		                      <div>
-		                        <div className="uppercase tracking-[0.12em] text-stone-400">Navigation help</div>
-		                        <div className="mt-1 leading-5 text-stone-600">
-		                          {pageInsight.navigationTips.slice(0, 2).join(' | ')}
-		                        </div>
-		                      </div>
-		                    )}
-		                  </div>
-		                ) : (
-		                  <div className="mt-3 text-xs leading-5 text-stone-500">
-		                    {extensionNeedsUpgrade
-		                      ? `Update the BrowserBud Chrome extension to v${REQUIRED_EXTENSION_VERSION}+ to warm page and PDF analysis.`
-		                      : pageInsightStatus === 'warming'
-		                      ? 'BrowserBud is reading and preparing the current page in the background.'
-		                      : pageInsightStatus === 'error'
-		                        ? pageInsightError || 'Background page analysis failed for this page.'
-		                        : configuredApiKey
-		                          ? 'Open a page or PDF with extension context enabled to warm a reusable summary.'
-		                          : 'Add your Gemini key to enable background page analysis.'}
-		                  </div>
-		                )}
-		              </div>
-		            </div>
+              <button
+                type="button"
+                onClick={() => setIsMicMuted(!isMicMuted)}
+                disabled={!isRunning}
+                className={`p-2.5 rounded-lg border transition-all ${
+                  !isRunning
+                    ? 'bg-stone-50 border-stone-200 text-stone-400 cursor-not-allowed'
+                    : isMicMuted
+                      ? 'bg-rose-50 border-rose-200 text-rose-500'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-600 hover:bg-emerald-100'
+                }`}
+                title={isMicMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+              >
+                {isMicMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+              </button>
+            </div>
+          </div>
 
-		            {/* Screen Share Preview */}
-	            <div className="space-y-3">
-	              <div className="flex items-center justify-between">
-	                <label className="text-sm font-medium text-stone-700 flex items-center gap-2">
-	                  <Monitor className="w-4 h-4 text-stone-400" />
-	                  {captureRequirements.requiresScreenShare ? 'Screen Source' : 'Screen Source (Optional)'}
-	                </label>
-	                <button
-	                  onClick={toggleSharing}
-                  className={`text-xs px-3 py-1.5 rounded-lg font-medium transition-colors ${
-                    isSharing
-                      ? 'bg-rose-50 text-rose-600 hover:bg-rose-100'
-                      : 'bg-teal-50 text-teal-600 hover:bg-teal-100'
-                  }`}
-                >
-                  {isSharing ? 'Stop Sharing' : 'Share Tab/Screen'}
-                </button>
+          <div className="bg-white border border-[#E8E5E0] rounded-xl p-5 space-y-5 shadow-sm">
+
+            {/* Screen Share Preview */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-sm font-medium text-stone-700 flex items-center gap-2">
+                  <Monitor className="w-4 h-4 text-stone-400" />
+                  {captureRequirements.requiresScreenShare ? 'Screen Source' : 'Screen Source (Optional)'}
+                </label>
+                {isSharing ? (
+                  <button
+                    type="button"
+                    onClick={toggleSharing}
+                    className="text-xs px-3 py-1.5 rounded-lg font-medium transition-colors bg-rose-50 text-rose-600 hover:bg-rose-100"
+                  >
+                    Stop Sharing
+                  </button>
+                ) : !primaryButtonShowsShareCta ? (
+                  <button
+                    type="button"
+                    onClick={toggleSharing}
+                    className="text-xs px-3 py-1.5 rounded-lg font-medium transition-colors bg-teal-50 text-teal-700 hover:bg-teal-100"
+                  >
+                    Share Tab/Screen
+                  </button>
+                ) : (
+                  <span className="text-xs font-medium text-teal-700">
+                    Click preview to share
+                  </span>
+                )}
               </div>
 
-              <div className="relative aspect-video bg-stone-50 rounded-lg overflow-hidden border border-stone-200 shadow-inner flex items-center justify-center">
+              <div
+                onClick={!isSharing ? () => { void toggleSharing(); } : undefined}
+                role={!isSharing ? 'button' : undefined}
+                tabIndex={!isSharing ? 0 : undefined}
+                onKeyDown={!isSharing ? (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void toggleSharing();
+                  }
+                } : undefined}
+                className={`relative aspect-video bg-stone-50 rounded-lg overflow-hidden border border-stone-200 shadow-inner flex items-center justify-center ${
+                  !isSharing ? 'cursor-pointer hover:border-teal-300 hover:bg-teal-50/30 transition-colors' : ''
+                }`}
+              >
                 {!isSharing && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center text-stone-400 gap-2">
-                    <MonitorOff className="w-8 h-8 opacity-50" />
-                    <span className="text-sm">No screen shared</span>
+                    <MonitorOff className="w-7 h-7 opacity-50" />
+                    <span className="text-xs font-medium text-stone-500">No screen shared — click to select tab or screen</span>
                   </div>
                 )}
                 <video
@@ -3819,15 +3804,243 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
                 />
               </div>
 
-	              <div className="flex items-start gap-2 text-xs text-stone-500 bg-stone-50 p-3 rounded-xl border border-stone-200">
-	                <Info className="w-4 h-4 shrink-0 text-teal-500" />
-	                <p>
-	                  {captureRequirements.requiresScreenShare
-	                    ? 'To have the companion follow you across all tabs, choose "Entire Screen" when sharing.'
-	                    : 'Screen-share stays available as a parallel visual signal, but this mode can run from the extension context alone.'}
-	                </p>
-	              </div>
-	            </div>
+              <div className="flex items-start gap-2 text-xs text-stone-500 bg-stone-50 p-2.5 rounded-xl border border-stone-200">
+                <Info className="w-4 h-4 shrink-0 text-teal-500" />
+                <p>
+                  {captureRequirements.requiresScreenShare
+                    ? 'To have the companion follow you across all tabs, choose "Entire Screen" when sharing.'
+                    : 'Screen-share stays available as a parallel visual signal, but this mode can run from the extension context alone.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <label className="text-sm font-medium text-stone-700 flex items-center gap-2">
+                <Globe className="w-4 h-4 text-stone-400" />
+                Capture Mode
+              </label>
+              <div className="grid grid-cols-1 gap-2">
+                {CAPTURE_MODES.map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => {
+                      setCaptureMode(mode.id);
+                      if (mode.id !== 'screen-share') {
+                        setShowExtensionPanel(true);
+                      }
+                    }}
+                    disabled={isRunning}
+                    className={`rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                      captureMode === mode.id
+                        ? 'border-teal-300 bg-teal-50'
+                        : 'border-stone-200 bg-white hover:bg-stone-50'
+                    } ${isRunning ? 'cursor-not-allowed opacity-60' : ''}`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="text-sm font-medium text-stone-900">{mode.label}</div>
+                      <div className={`text-[11px] font-semibold uppercase tracking-[0.14em] ${
+                        captureMode === mode.id ? 'text-teal-700' : 'text-stone-400'
+                      }`}>
+                        {captureMode === mode.id ? 'Selected' : 'Available'}
+                      </div>
+                    </div>
+                    <p className="mt-0.5 text-xs leading-5 text-stone-500">{mode.description}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Collapsible Chrome Extension Context & Developer Diagnostics */}
+            <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5">
+              <button
+                type="button"
+                onClick={() => setShowExtensionPanel((current) => !current)}
+                aria-expanded={showExtensionPanel || captureMode !== 'screen-share'}
+                data-testid="toggle-extension-panel"
+                className="flex w-full items-center justify-between gap-3 text-left"
+              >
+                <div className="flex items-center gap-2">
+                  <span className={`h-2 w-2 rounded-full ${
+                    extensionNeedsUpgrade
+                      ? 'bg-rose-500'
+                      : extensionBridgeReady
+                        ? 'bg-emerald-500'
+                        : extensionBridgeChecked
+                          ? 'bg-amber-500'
+                          : 'bg-stone-300'
+                  }`} />
+                  <span className="text-xs font-medium text-stone-700">Chrome Extension Context</span>
+                  <span className="text-[11px] uppercase tracking-[0.12em] text-stone-400">{extensionStatus}</span>
+                </div>
+                <span className="text-xs font-medium text-stone-500">
+                  {showExtensionPanel || captureMode !== 'screen-share' ? 'Hide' : 'Show'}
+                </span>
+              </button>
+
+              {(showExtensionPanel || captureMode !== 'screen-share') && (
+                <div className="mt-3 space-y-3 border-t border-stone-200 pt-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs leading-5 text-stone-500">
+                      Browser-native URL, nav, headings, forms, and action anchors for multimodal guidance.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        postBrowserBudBridgeRequest('REQUEST_EXTENSION_STATUS');
+                        postBrowserBudBridgeRequest('REQUEST_ACTIVE_CONTEXT');
+                      }}
+                      className="shrink-0 rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  {extensionVersion && (
+                    <div className="text-xs text-stone-400">Detected extension v{extensionVersion}</div>
+                  )}
+                  {extensionNeedsUpgrade && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs leading-5 text-rose-700">
+                      Installed extension version is too old for page warming, overlay, and highlight. Required: v{REQUIRED_EXTENSION_VERSION}+.
+                      Reload the BrowserBud extension, then reload BrowserBud and the actual browsing tab.
+                    </div>
+                  )}
+                  {extensionBridgeIssue && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800">
+                      {extensionBridgeIssue}
+                    </div>
+                  )}
+                  {browserContextPacket ? (
+                    <div className="rounded-xl border border-stone-200 bg-white px-4 py-3">
+                      <div className="text-sm font-medium text-stone-900">{browserContextPacket.title}</div>
+                      <div className="mt-1 break-all text-xs text-teal-700">{browserContextPacket.url}</div>
+                      {cleanInlineText(browserContextPacket.page.metaDescription) && (
+                        <div className="mt-2 text-xs leading-5 text-stone-500">
+                          {browserContextPacket.page.metaDescription}
+                        </div>
+                      )}
+                      <div className="mt-3 grid grid-cols-3 gap-2 text-xs text-stone-500">
+                        <div className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-2">
+                          <div className="uppercase tracking-[0.12em] text-stone-400">Section</div>
+                          <div className="mt-1 font-medium text-stone-700">
+                            {browserContextPacket.location.activeSection || 'Unknown'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-2">
+                          <div className="uppercase tracking-[0.12em] text-stone-400">Headings</div>
+                          <div className="mt-1 font-medium text-stone-700">{browserContextPacket.contentMap.headings.length}</div>
+                        </div>
+                        <div className="rounded-lg border border-stone-200 bg-stone-50 px-2 py-2">
+                          <div className="uppercase tracking-[0.12em] text-stone-400">Anchors</div>
+                          <div className="mt-1 font-medium text-stone-700">{browserContextPacket.anchors.length}</div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-stone-300 bg-white px-4 py-3 text-xs leading-5 text-stone-500">
+                      {extensionBridgeReady
+                        ? 'Extension bridge is connected, but no active browser page snapshot has arrived yet.'
+                        : extensionBridgeChecked
+                          ? 'Extension not detected in this tab yet. Screen Only mode works without an extension.'
+                          : 'Checking whether the BrowserBud Chrome extension is available in this tab.'}
+                    </div>
+                  )}
+
+                  <div className="rounded-xl border border-stone-200 bg-white px-4 py-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-medium text-stone-900">Prepared Page Analysis</div>
+                        <p className="mt-1 text-xs leading-5 text-stone-500">
+                          BrowserBud warms a deeper page summary and navigation hints in the background for the current page or PDF.
+                        </p>
+                      </div>
+                      <div className={`rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] ${
+                        pageInsightStatus === 'ready'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : pageInsightStatus === 'warming'
+                            ? 'bg-amber-50 text-amber-700'
+                            : pageInsightStatus === 'error'
+                              ? 'bg-rose-50 text-rose-700'
+                              : 'bg-stone-100 text-stone-500'
+                      }`}>
+                        {pageInsightStatusLabel}
+                      </div>
+                    </div>
+                    {pageInsight ? (
+                      <div className="mt-3 space-y-3 text-xs text-stone-600">
+                        <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2 leading-5 text-stone-700">
+                          {pageInsight.summary}
+                        </div>
+                        {pageInsight.navigationTips.length > 0 && (
+                          <div>
+                            <div className="uppercase tracking-[0.12em] text-stone-400">Navigation help</div>
+                            <div className="mt-1 leading-5 text-stone-600">
+                              {pageInsight.navigationTips.slice(0, 2).join(' | ')}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="mt-3 text-xs leading-5 text-stone-500">
+                        {extensionNeedsUpgrade
+                          ? `Update the BrowserBud Chrome extension to v${REQUIRED_EXTENSION_VERSION}+ to warm page and PDF analysis.`
+                          : pageInsightStatus === 'warming'
+                            ? 'BrowserBud is reading and preparing the current page in the background.'
+                            : pageInsightStatus === 'error'
+                              ? pageInsightError || 'Background page analysis failed for this page.'
+                              : configuredApiKey
+                                ? 'Open a page or PDF with extension context enabled to warm a reusable summary.'
+                                : 'Add your Gemini key to enable background page analysis.'}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setShowExtensionDiagnostics((current) => !current)}
+                      aria-expanded={showExtensionDiagnostics}
+                      className="text-xs font-medium text-stone-500 hover:text-stone-700 transition-colors"
+                    >
+                      {showExtensionDiagnostics ? 'Hide Developer Diagnostics' : 'Show Developer Diagnostics'}
+                    </button>
+                    {showExtensionDiagnostics && (
+                      <div className="mt-2 space-y-2">
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => runOverlayDiagnostic(true)}
+                            className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
+                          >
+                            Test Overlay
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => runOverlayDiagnostic(false)}
+                            className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
+                          >
+                            Clear Overlay
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void runHighlightDiagnostic();
+                            }}
+                            className="rounded-full border border-stone-200 bg-white px-3 py-1 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-100"
+                          >
+                            Test Highlight
+                          </button>
+                        </div>
+                        {extensionDiagnosticsMessage && (
+                          <div className="rounded-xl border border-stone-200 bg-white px-3 py-2 text-xs leading-5 text-stone-600">
+                            {extensionDiagnosticsMessage}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Personality Select & Management */}
             <div className="space-y-3">
@@ -3993,58 +4206,17 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
                 Grounding helps with factual lookups, but it adds latency. You can change this before starting the companion.
               </p>
             </div>
-
-            {/* Controls */}
-		            <div className="pt-4 border-t border-stone-200 flex gap-3">
-		              <button
-		                onClick={() => {
-		                  if (!configuredApiKey) {
-		                    setShowSettingsPanel(true);
-		                    return;
-		                  }
-		                  toggleRunning();
-		                }}
-		                disabled={!isRunning && !configuredApiKey ? false : !isRunning && !canStartCompanion}
-		                className={`flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-lg font-medium transition-all ${
-		                  !isRunning && !canStartCompanion
-		                    ? 'bg-stone-100 text-stone-400 cursor-not-allowed'
-		                    : !configuredApiKey
-		                      ? 'bg-amber-50 text-amber-700 hover:bg-amber-100 border border-amber-200'
-		                      : isRunning
-		                        ? 'bg-rose-50 text-rose-600 hover:bg-rose-100 border border-rose-200'
-		                        : 'bg-teal-600 text-white hover:bg-teal-700 shadow-md shadow-teal-600/15'
-		                }`}
-		              >
-		                {isRunning ? <Square className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
-		                {startButtonLabel}
-		              </button>
-
-              <button
-                onClick={() => setIsMicMuted(!isMicMuted)}
-                disabled={!isRunning}
-                className={`p-3 rounded-lg border transition-all ${
-                  !isRunning
-                    ? 'bg-stone-50 border-stone-200 text-stone-400 cursor-not-allowed'
-                    : isMicMuted
-                      ? 'bg-rose-50 border-rose-200 text-rose-500'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-600 hover:bg-emerald-100'
-                }`}
-                title={isMicMuted ? "Unmute Microphone" : "Mute Microphone"}
-              >
-                {isMicMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-              </button>
-            </div>
           </div>
         </div>
 
         {/* Right Panel: Feed & Notepad */}
-        <div className="lg:col-span-8 flex min-h-0 flex-col h-full bg-white border border-stone-200 rounded-xl overflow-hidden shadow-sm">
+        <div className="lg:col-span-8 flex min-h-[540px] lg:min-h-0 flex-col lg:h-full bg-white border border-stone-200 rounded-xl overflow-hidden shadow-sm">
 
           {/* Tabs Header */}
-	          <div className="px-4 pt-4 border-b border-stone-200 bg-white flex flex-col gap-4 z-10">
-	            <div className="flex flex-col gap-3 px-2">
-	              <div className="flex items-center justify-between gap-3">
-	                <div className="flex items-center gap-4">
+          <div className="px-4 pt-4 border-b border-stone-200 bg-white flex flex-col gap-3 z-10">
+            <div className="flex flex-col gap-3 px-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
                   <div className={`flex items-center gap-2 text-xs font-medium px-2.5 py-1 rounded-full border ${
                     isRunning ? 'bg-emerald-50 text-emerald-600 border-emerald-200' : 'bg-stone-100 text-stone-500 border-stone-200'
                   }`}>
@@ -4052,108 +4224,127 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
                     {isRunning ? 'LIVE' : 'OFFLINE'}
                   </div>
 
-	                  <button
-	                    onClick={() => sendSessionPrompt(TIMED_COMMENTARY_PROMPT)}
-	                    disabled={!isRunning}
-	                    className="text-xs bg-stone-100 hover:bg-stone-200 text-stone-600 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50"
-	                  >
-	                    Force Comment
-	                  </button>
-	                </div>
+                  <button
+                    onClick={() => sendSessionPrompt(TIMED_COMMENTARY_PROMPT)}
+                    disabled={!isRunning}
+                    className="text-xs bg-stone-100 hover:bg-stone-200 text-stone-600 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50"
+                  >
+                    Force Comment
+                  </button>
 
-	                <div className="relative">
-	                  <button
-	                    ref={settingsButtonRef}
-	                    onClick={() => setShowSettingsPanel((current) => !current)}
-	                    className="inline-flex items-center gap-2 rounded-full border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-50"
-	                  >
-	                    <Settings className="h-4 w-4" />
-	                    <span>Settings</span>
-	                    <span className={`h-2 w-2 rounded-full ${configuredApiKey ? 'bg-emerald-500' : 'bg-amber-400'}`} />
-	                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowDebugCards((current) => !current)}
+                    aria-expanded={showDebugCards}
+                    data-testid="toggle-debug-cards"
+                    className="text-xs border border-stone-200 bg-white hover:bg-stone-50 text-stone-500 px-2.5 py-1.5 rounded-lg transition-colors"
+                  >
+                    {showDebugCards ? 'Hide Debug' : 'Debug'}
+                  </button>
+                </div>
 
-	                  <AnimatePresence>
-	                    {showSettingsPanel && (
-	                      <motion.div
-	                        ref={settingsPanelRef}
-	                        initial={{ opacity: 0, y: -8, scale: 0.98 }}
-	                        animate={{ opacity: 1, y: 0, scale: 1 }}
-	                        exit={{ opacity: 0, y: -8, scale: 0.98 }}
-	                        transition={{ duration: 0.18, ease: 'easeOut' }}
-	                        className="absolute right-0 top-full z-20 mt-3 w-[min(28rem,calc(100vw-3rem))] rounded-[28px] border border-stone-200 bg-white p-5 shadow-xl shadow-stone-300/30"
-	                      >
-	                        <div className="flex items-start justify-between gap-4">
-	                          <div>
-	                            <div className="inline-flex items-center gap-2 rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-teal-700">
-	                              <Settings className="h-3.5 w-3.5" />
-	                              Settings
-	                            </div>
-	                            <h3 className="mt-3 text-lg font-semibold text-stone-900">Bring Your Own Gemini Key</h3>
-	                            <p className="mt-1 text-sm leading-6 text-stone-500">
-	                              Stored locally in this browser for alpha use. Managed accounts and hosted billing can come later.
-	                            </p>
-	                          </div>
-	                          <button
-	                            onClick={() => setShowSettingsPanel(false)}
-	                            className="text-xs font-medium text-stone-400 transition-colors hover:text-stone-600"
-	                          >
-	                            Close
-	                          </button>
-	                        </div>
+                <div className="relative">
+                  <button
+                    ref={settingsButtonRef}
+                    onClick={() => setShowSettingsPanel((current) => !current)}
+                    className="inline-flex items-center gap-2 rounded-full border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-600 transition-colors hover:bg-stone-50"
+                  >
+                    <Settings className="h-4 w-4" />
+                    <span>Settings</span>
+                    <span className={`h-2 w-2 rounded-full ${configuredApiKey ? 'bg-emerald-500' : 'bg-amber-400'}`} />
+                  </button>
 
-	                        <div className="mt-5 rounded-2xl border border-stone-200 bg-stone-50 p-4">
-	                          <div className="flex items-center justify-between gap-3">
-	                            <div className="text-xs font-medium uppercase tracking-[0.14em] text-stone-400">
-	                              Gemini API Key
-	                            </div>
-	                            <button
-	                              onClick={() => setUserApiKey('')}
-	                              className="text-xs text-stone-400 transition-colors hover:text-stone-600"
-	                              data-testid="clear-api-key-button"
-	                              data-agent-action="clear-api-key"
-	                              data-agent-danger="true"
-	                            >
-	                              Clear
-	                            </button>
-	                          </div>
-
-	                          <input
-	                            type={showApiKey ? 'text' : 'password'}
-	                            value={userApiKey}
-	                            onChange={(event) => setUserApiKey(event.target.value)}
-	                            placeholder="Paste your Gemini API key"
-	                            autoCapitalize="off"
-	                            autoCorrect="off"
-	                            spellCheck={false}
-	                            className="mt-3 w-full rounded-2xl border border-stone-200 bg-white px-4 py-3 text-sm text-stone-800 focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/20"
-	                          />
-
-	                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
-	                            <div>
-	                              {configuredApiKey ? 'Stored locally on this device.' : 'Required before you can start the companion.'}
-	                            </div>
-	                            <button
-	                              onClick={() => setShowApiKey((current) => !current)}
-	                              className="rounded-full border border-stone-200 bg-white px-3 py-1 font-medium text-stone-600 transition-colors hover:bg-stone-100"
-	                            >
-	                              {showApiKey ? 'Hide key' : 'Show key'}
-	                            </button>
-	                          </div>
-	                        </div>
-
-	                        <div className="mt-4 rounded-2xl border border-stone-200 bg-stone-50 p-4">
-                          <div className="flex items-center justify-between gap-4">
-                            <div>
-                              <div className="text-xs font-medium uppercase tracking-[0.14em] text-stone-400">
-                                Experimental Flags
-                              </div>
-                              <p className="mt-1 text-sm leading-6 text-stone-500">
-                                Extension-driven features that are still being tuned.
-                              </p>
+                  <AnimatePresence>
+                    {showSettingsPanel && (
+                      <motion.div
+                        ref={settingsPanelRef}
+                        initial={{ opacity: 0, y: -8, scale: 0.98 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: -8, scale: 0.98 }}
+                        transition={{ duration: 0.18, ease: 'easeOut' }}
+                        className="absolute right-0 top-full z-20 mt-3 max-h-[calc(100vh-7rem)] overflow-y-auto w-[min(28rem,calc(100vw-3rem))] rounded-[28px] border border-stone-200 bg-white p-5 shadow-xl shadow-stone-300/30 custom-scrollbar"
+                      >
+                        <div className="flex items-start justify-between gap-4">
+                          <div>
+                            <div className="inline-flex items-center gap-2 rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-teal-700">
+                              <Settings className="h-3.5 w-3.5" />
+                              Settings
                             </div>
+                            <h3 className="mt-3 text-lg font-semibold text-stone-900">Bring Your Own Gemini Key</h3>
+                            <p className="mt-1 text-sm leading-6 text-stone-500">
+                              Stored locally in this browser for alpha use. Managed accounts and hosted billing can come later.
+                            </p>
+                          </div>
+                          <button
+                            onClick={() => setShowSettingsPanel(false)}
+                            className="text-xs font-medium text-stone-400 transition-colors hover:text-stone-600"
+                          >
+                            Close
+                          </button>
+                        </div>
+
+                        <div className="mt-4 rounded-2xl border border-stone-200 bg-stone-50 p-4">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="text-xs font-medium uppercase tracking-[0.14em] text-stone-400">
+                              Gemini API Key
+                            </div>
+                            <button
+                              onClick={() => setUserApiKey('')}
+                              className="text-xs text-stone-400 transition-colors hover:text-stone-600"
+                              data-testid="clear-api-key-button"
+                              data-agent-action="clear-api-key"
+                              data-agent-danger="true"
+                            >
+                              Clear
+                            </button>
                           </div>
 
-                          <div className="mt-4 rounded-xl border border-stone-200 bg-white px-4 py-3">
+                          <input
+                            ref={apiKeyInputRef}
+                            type={showApiKey ? 'text' : 'password'}
+                            value={userApiKey}
+                            onChange={(event) => setUserApiKey(event.target.value)}
+                            placeholder="Paste your Gemini API key"
+                            autoCapitalize="off"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            className="mt-3 w-full rounded-2xl border border-stone-200 bg-white px-4 py-3 text-sm text-stone-800 focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500/20"
+                          />
+
+                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
+                            <div>
+                              {configuredApiKey ? 'Stored locally on this device.' : 'Required before you can start the companion.'}
+                            </div>
+                            <button
+                              onClick={() => setShowApiKey((current) => !current)}
+                              className="rounded-full border border-stone-200 bg-white px-3 py-1 font-medium text-stone-600 transition-colors hover:bg-stone-100"
+                            >
+                              {showApiKey ? 'Hide key' : 'Show key'}
+                            </button>
+                          </div>
+
+                          <div className="mt-3 border-t border-stone-200 pt-3 text-xs text-stone-600">
+                            Need a key?{' '}
+                            <a
+                              href="https://aistudio.google.com/apikey"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-medium text-teal-700 underline underline-offset-2 hover:text-teal-800"
+                            >
+                              Create a Gemini API key in Google AI Studio ↗
+                            </a>
+                          </div>
+                        </div>
+
+                        <details className="mt-4 rounded-2xl border border-stone-200 bg-stone-50 p-4">
+                          <summary className="cursor-pointer list-none flex items-center justify-between gap-3 text-xs font-medium uppercase tracking-[0.14em] text-stone-500">
+                            <span>Experimental Flags</span>
+                            <span className="text-[11px] normal-case tracking-normal text-stone-400">Extension highlighting</span>
+                          </summary>
+                          <p className="mt-2 text-xs leading-5 text-stone-500">
+                            Extension-driven features that are still being tuned.
+                          </p>
+                          <div className="mt-3 rounded-xl border border-stone-200 bg-white px-4 py-3">
                             <label className="flex items-start justify-between gap-4">
                               <div>
                                 <div className="text-sm font-medium text-stone-900">Element highlighting</div>
@@ -4174,105 +4365,104 @@ ${browserContextEnabled ? '- When the user asks about off-screen content, page c
                               </button>
                             </label>
                           </div>
-                        </div>
+                        </details>
 
-	                        <div className="mt-4 rounded-2xl border border-stone-200 bg-stone-50 p-4">
-	                          <div className="flex items-start justify-between gap-3">
-	                            <div>
-	                              <div className="text-xs font-medium uppercase tracking-[0.14em] text-stone-400">
-	                                Model Input Preview
-	                              </div>
-	                              <p className="mt-1 text-sm leading-6 text-stone-500">
-	                                Screen frames are primary for current visible state. Browser context and prepared page analysis are supplemental.
-	                              </p>
-	                            </div>
-	                          </div>
+                        <details className="mt-3 rounded-2xl border border-stone-200 bg-stone-50 p-4">
+                          <summary className="cursor-pointer list-none flex items-center justify-between gap-3 text-xs font-medium uppercase tracking-[0.14em] text-stone-500">
+                            <span>Model Input Preview</span>
+                            <span className="text-[11px] normal-case tracking-normal text-stone-400">Frame &amp; context logs</span>
+                          </summary>
+                          <p className="mt-2 text-xs leading-5 text-stone-500">
+                            Screen frames are primary for current visible state. Browser context and prepared page analysis are supplemental.
+                          </p>
 
-	                          <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
-	                            <div className="rounded-xl border border-stone-200 bg-white px-3 py-2">
-	                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Last Screen Frame</div>
-	                              <div className="mt-1 text-sm font-medium text-stone-700">
-	                                {modelInputPreview.lastScreenFrameAt
-	                                  ? new Date(modelInputPreview.lastScreenFrameAt).toLocaleTimeString()
-	                                  : 'None yet'}
-	                              </div>
-	                            </div>
-	                            <div className="rounded-xl border border-stone-200 bg-white px-3 py-2">
-	                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Browser Context</div>
-	                              <div className="mt-1 text-sm font-medium text-stone-700">
-	                                {modelInputPreview.lastBrowserContextCapturedAt
-	                                  ? new Date(modelInputPreview.lastBrowserContextCapturedAt).toLocaleTimeString()
-	                                  : 'None yet'}
-	                              </div>
-	                            </div>
-	                            <div className="rounded-xl border border-stone-200 bg-white px-3 py-2">
-	                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Prepared Analysis</div>
-	                              <div className="mt-1 text-sm font-medium text-stone-700">
-	                                {modelInputPreview.lastPageInsightGeneratedAt
-	                                  ? new Date(modelInputPreview.lastPageInsightGeneratedAt).toLocaleTimeString()
-	                                  : 'None yet'}
-	                              </div>
-	                            </div>
-	                          </div>
+                          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            <div className="rounded-xl border border-stone-200 bg-white px-3 py-2">
+                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Last Screen Frame</div>
+                              <div className="mt-1 text-sm font-medium text-stone-700">
+                                {modelInputPreview.lastScreenFrameAt
+                                  ? new Date(modelInputPreview.lastScreenFrameAt).toLocaleTimeString()
+                                  : 'None yet'}
+                              </div>
+                            </div>
+                            <div className="rounded-xl border border-stone-200 bg-white px-3 py-2">
+                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Browser Context</div>
+                              <div className="mt-1 text-sm font-medium text-stone-700">
+                                {modelInputPreview.lastBrowserContextCapturedAt
+                                  ? new Date(modelInputPreview.lastBrowserContextCapturedAt).toLocaleTimeString()
+                                  : 'None yet'}
+                              </div>
+                            </div>
+                            <div className="rounded-xl border border-stone-200 bg-white px-3 py-2">
+                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Prepared Analysis</div>
+                              <div className="mt-1 text-sm font-medium text-stone-700">
+                                {modelInputPreview.lastPageInsightGeneratedAt
+                                  ? new Date(modelInputPreview.lastPageInsightGeneratedAt).toLocaleTimeString()
+                                  : 'None yet'}
+                              </div>
+                            </div>
+                          </div>
 
-	                          {lastScreenFramePreview && (
-	                            <div className="mt-4">
-	                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Latest Screen Frame</div>
-	                              <img
-	                                src={lastScreenFramePreview}
-	                                alt="Latest screen frame sent to the live model"
-	                                className="mt-2 h-28 w-full rounded-xl border border-stone-200 object-cover"
-	                              />
-	                            </div>
-	                          )}
+                          {lastScreenFramePreview && (
+                            <div className="mt-3">
+                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Latest Screen Frame</div>
+                              <img
+                                src={lastScreenFramePreview}
+                                alt="Latest screen frame sent to the live model"
+                                className="mt-2 h-28 w-full rounded-xl border border-stone-200 object-cover"
+                              />
+                            </div>
+                          )}
 
-	                          <div className="mt-4 space-y-3">
-	                            <div>
-	                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Latest Browser Context Prompt</div>
-	                              <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-stone-200 bg-white px-3 py-3 text-[11px] leading-5 text-stone-600 whitespace-pre-wrap">
-	                                {modelInputPreview.lastBrowserContextPrompt || 'No browser-context prompt has been injected yet.'}
-	                              </div>
-	                            </div>
-	                            <div>
-	                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Latest Prepared Analysis Prompt</div>
-	                              <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-stone-200 bg-white px-3 py-3 text-[11px] leading-5 text-stone-600 whitespace-pre-wrap">
-	                                {modelInputPreview.lastPageInsightPrompt || 'No prepared page-analysis prompt has been injected yet.'}
-	                              </div>
-	                            </div>
-	                          </div>
-	                        </div>
-	                      </motion.div>
-	                    )}
-	                  </AnimatePresence>
-	                </div>
-	              </div>
-
-	              <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
-                <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
-                  <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Session Handle</div>
-                  <div className="mt-1 text-sm font-medium text-stone-700 font-mono">{truncateSessionHandle(debugState.currentSessionHandle)}</div>
+                          <div className="mt-3 space-y-3">
+                            <div>
+                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Latest Browser Context Prompt</div>
+                              <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-stone-200 bg-white px-3 py-3 text-[11px] leading-5 text-stone-600 whitespace-pre-wrap">
+                                {modelInputPreview.lastBrowserContextPrompt || 'No browser-context prompt has been injected yet.'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Latest Prepared Analysis Prompt</div>
+                              <div className="mt-2 max-h-40 overflow-y-auto rounded-xl border border-stone-200 bg-white px-3 py-3 text-[11px] leading-5 text-stone-600 whitespace-pre-wrap">
+                                {modelInputPreview.lastPageInsightPrompt || 'No prepared page-analysis prompt has been injected yet.'}
+                              </div>
+                            </div>
+                          </div>
+                        </details>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
-                <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
-                  <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">First Audio</div>
-                  <div className="mt-1 text-sm font-medium text-stone-700">{formatLatency(debugState.firstAudioLatencyMs)}</div>
-                </div>
-                <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
-                  <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Last Reconnect</div>
-                  <div className="mt-1 text-sm font-medium text-stone-700">{debugState.lastReconnectAt || 'None'}</div>
-                  <div className="text-xs text-stone-500">{debugState.lastReconnectReason || 'No reconnects yet'}</div>
-                </div>
-                <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
-                  <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Session Debug</div>
-                  <div className="mt-1 text-sm font-medium text-stone-700">Search {sessionSearchEnabled ? 'ON' : 'OFF'}</div>
-                  <div className="text-xs text-stone-500">
-                    {debugState.lastAutoSaveAt ? `Helpful save ${debugState.lastAutoSaveAt}` : 'No helpful auto saves yet'}
+              </div>
+
+              {showDebugCards && (
+                <div data-testid="debug-cards-grid" className="grid grid-cols-1 gap-2 md:grid-cols-4">
+                  <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
+                    <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Session Handle</div>
+                    <div className="mt-1 text-sm font-medium text-stone-700 font-mono">{truncateSessionHandle(debugState.currentSessionHandle)}</div>
                   </div>
-	                  <div className="text-xs text-stone-500">
-	                    {debugState.lastCommentaryAt ? `Commentary ${debugState.lastCommentaryAt}` : 'No timed commentary yet'}
-	                  </div>
-	                </div>
-	              </div>
-	            </div>
+                  <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
+                    <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">First Audio</div>
+                    <div className="mt-1 text-sm font-medium text-stone-700">{formatLatency(debugState.firstAudioLatencyMs)}</div>
+                  </div>
+                  <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
+                    <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Last Reconnect</div>
+                    <div className="mt-1 text-sm font-medium text-stone-700">{debugState.lastReconnectAt || 'None'}</div>
+                    <div className="text-xs text-stone-500">{debugState.lastReconnectReason || 'No reconnects yet'}</div>
+                  </div>
+                  <div className="rounded-lg border border-stone-200 bg-stone-50 px-3 py-2">
+                    <div className="text-[11px] uppercase tracking-[0.14em] text-stone-400">Session Debug</div>
+                    <div className="mt-1 text-sm font-medium text-stone-700">Search {sessionSearchEnabled ? 'ON' : 'OFF'}</div>
+                    <div className="text-xs text-stone-500">
+                      {debugState.lastAutoSaveAt ? `Helpful save ${debugState.lastAutoSaveAt}` : 'No helpful auto saves yet'}
+                    </div>
+                    <div className="text-xs text-stone-500">
+                      {debugState.lastCommentaryAt ? `Commentary ${debugState.lastCommentaryAt}` : 'No timed commentary yet'}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
 	            <div className="flex gap-1 overflow-x-auto custom-scrollbar pb-2">
 	              {TAB_BUTTONS.map(({ id, label, Icon }) => (
 	                <button

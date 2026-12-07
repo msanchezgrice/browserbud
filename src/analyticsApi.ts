@@ -8,13 +8,23 @@ import type {
   AnalyticsSummaryRecord,
   SessionRecapPayload,
 } from './analyticsTypes';
-import { resolveAnalyticsApiUrl } from './clientConfig';
+import { isRemoteAnalyticsEnabled, resolveAnalyticsApiUrl } from './clientConfig';
 
-const ANALYTICS_API_URL = resolveAnalyticsApiUrl({
+const viteEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+
+export const REMOTE_ANALYTICS_ENABLED = isRemoteAnalyticsEnabled({
   configuredUrl: process.env.BROWSERBUD_LOCAL_API_URL,
-  windowOrigin: typeof window === 'undefined' ? '' : window.location.origin,
+  enableRemoteAnalytics: viteEnv?.VITE_ENABLE_REMOTE_ANALYTICS,
   windowHostname: typeof window === 'undefined' ? '' : window.location.hostname,
 });
+
+const ANALYTICS_API_URL = REMOTE_ANALYTICS_ENABLED
+  ? resolveAnalyticsApiUrl({
+    configuredUrl: process.env.BROWSERBUD_LOCAL_API_URL,
+    windowOrigin: typeof window === 'undefined' ? '' : window.location.origin,
+    windowHostname: typeof window === 'undefined' ? '' : window.location.hostname,
+  })
+  : null;
 
 async function request<TResponse>(pathname: string, init?: RequestInit): Promise<TResponse | null> {
   if (!ANALYTICS_API_URL) {

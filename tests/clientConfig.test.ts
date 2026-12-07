@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   BROWSERBUD_API_KEY_STORAGE_KEY,
   createStoredApiKeyController,
+  isRemoteAnalyticsEnabled,
   resolveAnalyticsApiUrl,
 } from '../src/clientConfig';
 
@@ -61,4 +62,39 @@ test('stored api key controller trims persisted values and removes blanks', () =
   controller.set('   ');
   assert.equal(storage.has(BROWSERBUD_API_KEY_STORAGE_KEY), false);
   assert.equal(controller.get(), '');
+});
+
+test('isRemoteAnalyticsEnabled disables broken production calls by default while keeping local dev enabled', () => {
+  assert.equal(
+    isRemoteAnalyticsEnabled({
+      configuredUrl: '',
+      enableRemoteAnalytics: '',
+      windowHostname: 'browserbud.com',
+    }),
+    false,
+  );
+  assert.equal(
+    isRemoteAnalyticsEnabled({
+      configuredUrl: '',
+      enableRemoteAnalytics: 'true',
+      windowHostname: 'browserbud.com',
+    }),
+    true,
+  );
+  assert.equal(
+    isRemoteAnalyticsEnabled({
+      configuredUrl: '',
+      enableRemoteAnalytics: '',
+      windowHostname: 'localhost',
+    }),
+    true,
+  );
+  assert.equal(
+    isRemoteAnalyticsEnabled({
+      configuredUrl: 'http://127.0.0.1:3011/api/analytics',
+      enableRemoteAnalytics: '',
+      windowHostname: 'browserbud.com',
+    }),
+    true,
+  );
 });

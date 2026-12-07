@@ -14,6 +14,7 @@ import {
   Activity,
   Globe,
 } from 'lucide-react';
+import { trackFunnelEvent } from './telemetry';
 
 /* ------------------------------------------------------------------ */
 /*  Reusable helpers                                                   */
@@ -280,6 +281,7 @@ export default function Landing() {
             href="/app"
             data-testid="cta-nav-try-it-now"
             data-agent-action="open-app"
+            onClick={() => trackFunnelEvent('cta_clicked', { cta_id: 'cta-nav-try-it-now', location: 'landing_nav', target_path: '/app' })}
             className="hidden sm:inline-flex items-center gap-1.5 rounded-full bg-teal-600 px-5 py-2 text-sm font-medium text-white shadow-sm shadow-teal-600/20 hover:bg-teal-700 transition-colors"
           >
             Try It Now
@@ -333,6 +335,7 @@ export default function Landing() {
             href="/app"
             data-testid="cta-hero-open-alpha"
             data-agent-action="open-app"
+            onClick={() => trackFunnelEvent('cta_clicked', { cta_id: 'cta-hero-open-alpha', location: 'landing_hero', target_path: '/app' })}
             className="inline-flex items-center gap-2 rounded-full bg-teal-600 px-7 py-3 text-[15px] font-semibold text-white shadow-md shadow-teal-600/20 hover:bg-teal-700 transition-colors"
           >
             Open The Alpha <ArrowRight size={16} />
