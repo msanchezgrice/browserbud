@@ -3,7 +3,7 @@
   "description": "Screen-aware AI companion for desktop browsers. Users share a tab or screen, bring their own Gemini API key, and BrowserBud answers questions about what is on screen, saves notes and context, and produces a structured activity log and session recap.",
   "url": "https://browserbud.com",
   "documentation": "https://browserbud.com/agents.md",
-  "contact": "msanchezgrice@gmail.com",
+  "contact": "support@browserbud.com",
   "guardrails": {
     "allowed_actions": [
       "Read and cite any public page on browserbud.com",

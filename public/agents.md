@@ -37,4 +37,4 @@ Requires explicit user initiation (never do these autonomously):
 
 ## Contact
 
-Questions or corrections: email msanchezgrice@gmail.com with "BrowserBud" in the subject line, or see https://browserbud.com/contact.
+Questions or corrections: email support@browserbud.com with "BrowserBud" in the subject line, or see https://browserbud.com/contact.

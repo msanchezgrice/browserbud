@@ -34,7 +34,7 @@
 ## Company and legal
 
 - [About](https://browserbud.com/about)
-- [Contact](https://browserbud.com/contact): email msanchezgrice@gmail.com with "BrowserBud" in the subject line
+- [Contact](https://browserbud.com/contact): email support@browserbud.com with "BrowserBud" in the subject line
 - [Privacy policy](https://browserbud.com/privacy)
 - [Terms of service](https://browserbud.com/terms)
 
